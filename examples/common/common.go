@@ -6,6 +6,8 @@ import (
 	_ "embed"
 	"fmt"
 	"image"
+	"os"
+	"strings"
 
 	cte "github.com/AllenDang/cimgui-go/ImGuiColorTextEdit"
 	"github.com/AllenDang/cimgui-go/backend"
@@ -38,6 +40,9 @@ var (
 	texture    *backend.Texture
 	barValues  []int64
 	textEditor *cte.TextEditor
+	emojiFont  *imgui.Font
+	emojiSize  float32 = 24
+	emojiWorkingSizeValues []float32
 )
 
 // Initialize prepares global variables. Call before anything related to backend.
@@ -56,6 +61,7 @@ func InputTextCallback(data imgui.InputTextCallbackData) int {
 }
 
 func AfterCreateContext() {
+	setupEmojiFont()
 	texture = backend.NewTextureFromRgba(img)
 	implot.CreateContext()
 	textEditor = cte.NewTextEditor()
@@ -90,10 +96,36 @@ func ShowWidgetsDemo() {
 	}, 0)
 
 	imgui.Begin("Window 1")
+	if emojiFont != nil {
+		emojiWorkingSizeValues = emojiCollectWorkingSizes(16, 48)
+		if len(emojiWorkingSizeValues) > 0 {
+			emojiSize = emojiWorkingSizeValues[emojiNearestSizeIndex(emojiSize)]
+		}
+	}
 	if imgui.ButtonV("Click Me", imgui.NewVec2(80, 20)) {
 		fmt.Println("Button clicked")
 	}
 	imgui.TextUnformatted("Unformatted text")
+	if len(emojiWorkingSizeValues) > 0 {
+		currentIdx := emojiNearestSizeIndex(emojiSize)
+		if imgui.SliderInt("Emoji size", &currentIdx, 0, int32(len(emojiWorkingSizeValues)-1)) {
+			emojiSize = emojiWorkingSizeValues[currentIdx]
+		}
+	} else {
+		imgui.SliderFloat("Emoji size", &emojiSize, 20, 40)
+	}
+	imgui.Text(fmt.Sprintf("Current emoji size: %.1f", emojiSize))
+	if emojiFont != nil {
+		imgui.Text(fmt.Sprintf("Working sizes (auto probe): %s", formatEmojiSizeValues(emojiWorkingSizeValues)))
+	}
+	if emojiFont != nil {
+		// Apple Color Emoji can disappear at non-strike sizes; keep rendering at the baked size.
+		imgui.PushFont(emojiFont, emojiSize)
+		imgui.TextUnformatted("😀 🚀 🍕 🧠 🎉")
+		imgui.PopFont()
+	} else {
+		imgui.TextUnformatted("[emoji font unavailable]")
+	}
 	imgui.Checkbox("Show demo window", &showDemoWindow)
 	if imgui.BeginCombo("Combo", "Combo preview") {
 		imgui.SelectableBoolPtr("Item 1", &selected)
@@ -120,6 +152,132 @@ func ShowWidgetsDemo() {
 	value1 = values[0]
 	imgui.ColorEdit4("Color Edit3", &color4)
 	imgui.End()
+}
+
+func setupEmojiFont() {
+	io := imgui.CurrentIO()
+	fonts := io.Fonts()
+
+	// Keep normal UI text behavior by explicitly adding the default font.
+	defaultCfg := imgui.NewFontConfig()
+	defaultFont := fonts.AddFontDefaultVectorV(defaultCfg)
+	io.SetFontDefault(defaultFont)
+
+	const emojiFontPath = "/System/Library/Fonts/Apple Color Emoji.ttc"
+	if _, err := os.Stat(emojiFontPath); err != nil {
+		fmt.Printf("emoji font setup skipped: %s not found: %v\n", emojiFontPath, err)
+		return
+	}
+
+	emojiConfig := imgui.NewFontConfig()
+	emojiConfig.SetMergeMode(false)
+	emojiConfig.SetFontNo(0)
+	emojiConfig.SetFontLoaderFlags(uint32(imgui.FreeTypeLoaderFlagsLoadColor | imgui.FreeTypeLoaderFlagsBitmap))
+
+	builder := imgui.NewFontGlyphRangesBuilder()
+	defer builder.Destroy()
+	emojiCodepoints := []imgui.Wchar{
+		0x1F600, // grinning face
+		0x1F680, // rocket
+		0x1F355, // pizza
+		0x1F9E0, // brain
+		0x1F389, // party popper
+	}
+	for _, cp := range emojiCodepoints {
+		builder.AddChar(cp)
+	}
+	emojiRanges := imgui.NewGlyphRange()
+	defer emojiRanges.Destroy()
+	builder.BuildRanges(emojiRanges)
+
+	emojiFont = fonts.AddFontFromFileTTFV(emojiFontPath, 24, emojiConfig, emojiRanges.Data())
+	if emojiFont == nil {
+		fmt.Printf("emoji font setup failed: could not load %s (freetype color font support may be unavailable)\n", emojiFontPath)
+		return
+	}
+	fmt.Printf(
+		"emoji font setup loaded: %s (font count: %d, glyphs: 😀=%v 🚀=%v 🍕=%v)\n",
+		emojiFontPath,
+		fonts.FontCount(),
+		emojiFont.IsGlyphInFont(0x1F600),
+		emojiFont.IsGlyphInFont(0x1F680),
+		emojiFont.IsGlyphInFont(0x1F355),
+	)
+	emojiWorkingSizeValues = emojiCollectWorkingSizes(16, 48)
+	if len(emojiWorkingSizeValues) > 0 {
+		emojiSize = emojiWorkingSizeValues[emojiNearestSizeIndex(emojiSize)]
+	}
+}
+
+func emojiWorksAtSize(size float32) bool {
+	if emojiFont == nil {
+		return false
+	}
+	// U+1F600 grinning face
+	baked := emojiFont.FontBaked(size)
+	if baked == nil {
+		return false
+	}
+	return emojiGlyphDrawable(baked.FindGlyphNoFallback(0x1F600)) &&
+		emojiGlyphDrawable(baked.FindGlyphNoFallback(0x1F680)) &&
+		emojiGlyphDrawable(baked.FindGlyphNoFallback(0x1F355))
+}
+
+func formatEmojiSizeValues(values []float32) string {
+	if len(values) == 0 {
+		return "(none in range)"
+	}
+	out := make([]string, 0, len(values))
+	for _, s := range values {
+		out = append(out, fmt.Sprintf("%.0f", s))
+	}
+	return strings.Join(out, ", ")
+}
+
+func emojiNearestSizeIndex(size float32) int32 {
+	if len(emojiWorkingSizeValues) == 0 {
+		return 0
+	}
+	bestIdx := 0
+	bestDiff := float32(1e9)
+	for i, s := range emojiWorkingSizeValues {
+		d := s - size
+		if d < 0 {
+			d = -d
+		}
+		if d < bestDiff {
+			bestDiff = d
+			bestIdx = i
+		}
+	}
+	return int32(bestIdx)
+}
+
+func emojiCollectWorkingSizes(minSize, maxSize int) []float32 {
+	var out []float32
+	for s := minSize; s <= maxSize; s++ {
+		if emojiWorksAtSize(float32(s)) {
+			out = append(out, float32(s))
+		}
+	}
+	return out
+}
+
+func emojiGlyphDrawable(g *imgui.FontGlyph) bool {
+	if g == nil || g.CData == nil {
+		return false
+	}
+	// Require non-zero metrics and non-zero atlas UV area.
+	if g.Visible() == 0 || g.AdvanceX() <= 0 {
+		return false
+	}
+	if g.X1() <= g.X0() || g.Y1() <= g.Y0() {
+		return false
+	}
+	if g.U1() <= g.U0() || g.V1() <= g.V0() {
+		return false
+	}
+	return true
 }
 
 func ShowPictureLoadingDemo() {
